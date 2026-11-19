@@ -1,0 +1,121 @@
+name: ai-resume-screener
+
+# Full stack:   docker compose up --build        -> http://localhost:8080
+# Infra only:   docker compose up -d postgres redis   (for `pnpm dev`)
+# Settings come from the root .env (see .env.example).
+
+x-server-env: &server-env
+  NODE_ENV: ${NODE_ENV:-production}
+  LOG_FORMAT: json
+  LOG_LEVEL: ${LOG_LEVEL:-info}
+  DATABASE_URL: postgres://${POSTGRES_USER:-screener}:${POSTGRES_PASSWORD:-screener}@postgres:5432/${POSTGRES_DB:-screener}
+  REDIS_URL: redis://redis:6379
+  UPLOAD_DIR: /app/uploads
+  CLIENT_ORIGIN: http://localhost:${CLIENT_HOST_PORT:-8080}
+  JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in the root .env (see .env.example)}
+  # Plain HTTP on localhost. Set to true behind HTTPS.
+  COOKIE_SECURE: ${COOKIE_SECURE:-false}
+  # nginx (client service) is one proxy hop in front of the API.
+  TRUST_PROXY: 1
+  WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-2}
+  AI_PROVIDER: ${AI_PROVIDER:-gemini}
+  GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+  GEMINI_EMBEDDING_MODEL: ${GEMINI_EMBEDDING_MODEL:-gemini-embedding-2}
+  GEMINI_EMBEDDING_DIMENSIONS: ${GEMINI_EMBEDDING_DIMENSIONS:-768}
+  GEMINI_LLM_MODEL: ${GEMINI_LLM_MODEL:-gemini-3.8-flash}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-screener}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-screener}
+      POSTGRES_DB: ${POSTGRES_DB:-screener}
+    ports:
+      - '${POSTGRES_HOST_PORT:-5433}:5432'
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # BullMQ requires noeviction so queue keys are never evicted.
+    command: ['redis-server', '--appendonly', 'yes', '--maxmemory-policy', 'noeviction']
+    ports:
+      - '${REDIS_HOST_PORT:-6380}:6379'
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # One-shot: applies migrations, then exits. api/worker wait for it.
+  migrate:
+    build: { context: ., dockerfile: server/Dockerfile }
+    image: ai-resume-screener-server
+    command: ['node', 'dist/migrate.js']
+    environment: *server-env
+    depends_on:
+      postgres: { condition: service_healthy }
+    restart: 'no'
+
+  api:
+    image: ai-resume-screener-server
+    command: ['node', '--enable-source-maps', 'dist/index.js']
+    init: true
+    restart: unless-stopped
+    environment: *server-env
+    volumes:
+      - uploads:/app/uploads
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "fetch('http://localhost:4000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+    stop_grace_period: 20s
+
+  worker:
+    image: ai-resume-screener-server
+    command: ['node', '--enable-source-maps', 'dist/worker.js']
+    init: true
+    restart: unless-stopped
+    environment: *server-env
+    volumes:
+      - uploads:/app/uploads
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+    # Lets an in-flight LLM call finish on `docker compose stop` (SIGTERM).
+    stop_grace_period: 60s
+
+  client:
+    build: { context: ., dockerfile: client/Dockerfile }
+    restart: unless-stopped
+    ports:
+      - '${CLIENT_HOST_PORT:-8080}:80'
+    depends_on:
+      api: { condition: service_healthy }
+
+volumes:
+  pgdata:
+  redisdata:
+  # Shared by api (writes uploads) and worker (reads them).
+  uploads:

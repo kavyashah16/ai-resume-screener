@@ -1,0 +1,26 @@
+# dependencies
+node_modules/
+
+# env (keep the examples)
+.env
+.env.*
+!.env.example
+
+# uploaded resumes
+uploads/
+
+# build output
+dist/
+build/
+coverage/
+*.tsbuildinfo
+
+# logs / os / editor
+*.log
+npm-debug.log*
+pnpm-debug.log*
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.idea/
